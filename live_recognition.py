@@ -16,6 +16,7 @@ Uso:
 import argparse
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -454,6 +455,16 @@ def main():
     backend_cfg = backend_client.load_config()
     if backend_cfg and not quiet_mode:
         print(f"[INFO] Envio al backend activado: {backend_cfg.url}")
+    elif not backend_cfg and not quiet_mode:
+        print(
+            "[INFO] Backend desactivado: sin BACKEND_URL no se envian peticiones HTTP. "
+            "Ej.: export BACKEND_URL=https://tu-servidor.com/api/plates"
+        )
+    if backend_cfg and not backend_cfg.token and not quiet_mode:
+        print(
+            "[WARN] Falta BACKEND_TOKEN; el API suele responder 401. Mismo token que en Postman (Bearer).",
+            file=sys.stderr,
+        )
 
     detector = PlateDetector()
     voter = PlateVoter(max_readings=5)
@@ -465,9 +476,25 @@ def main():
     fps = 0.0
     capture_count = 0
     last_saved_text = ""
+    # Resultado del ultimo POST al backend: True/False (solo en hilo principal)
+    backend_result_q: queue.Queue[bool] = queue.Queue()
+
+    def _on_backend_post_done(success: bool) -> None:
+        backend_result_q.put(success)
 
     try:
         while True:
+            # Aplicar reset si el envio al API fue 2xx (misma placa puede volver a detectarse luego)
+            while True:
+                try:
+                    if backend_result_q.get_nowait() and backend_cfg:
+                        voter.clear()
+                        current_plate_text = ""
+                        current_plate_type = None
+                        last_saved_text = ""
+                except queue.Empty:
+                    break
+
             ret, frame = cap.read()
             if not ret:
                 if not quiet_mode:
@@ -535,6 +562,7 @@ def main():
                                     score,
                                     voter.is_stable(),
                                     backend_cfg,
+                                    on_done=_on_backend_post_done,
                                 )
 
                     if (

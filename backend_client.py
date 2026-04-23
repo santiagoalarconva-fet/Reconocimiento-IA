@@ -1,34 +1,24 @@
 """
-Cliente HTTP para enviar placas detectadas a un backend externo.
+Cliente HTTP para enviar placas al backend (Railway: entry-registrations by plate).
 
-URL del API (en este orden de prioridad):
-  1. Variable de modulo BACKEND_URL (si la asignas antes de load_config / envio)
-  2. Variable de entorno BACKEND_URL (nombre en BACKEND_URL_ENV)
+  BACKEND_URL      URL del endpoint (modulo o env BACKEND_URL)
+  BACKEND_TOKEN    Token JWT o API (modulo o env); se envia Authorization: Bearer <token>
+  BACKEND_TIMEOUT  Segundos (default: 10)
 
-  BACKEND_TOKEN    Opcional: se envia como Authorization: Bearer <token>
-  BACKEND_TIMEOUT  Segundos para la peticion (default: 10)
-
-Cuerpo JSON de cada POST (application/json):
-
-  plate   Texto con espacio, ej. "QBW 59D"
-  type    "particular" | "moto" | ...
-  score   float 0..1
-  stable  bool
-  ts      ISO 8601
-
-Los envios se hacen en un hilo aparte para no bloquear la captura en la Raspberry Pi.
+El cuerpo del POST es solo: {"plate": "AB123CD"} (sin espacios), como exige el API.
+Sin BACKEND_TOKEN el servidor responde 401 Unauthorized.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 DEFAULT_TIMEOUT = 10.0
@@ -36,10 +26,14 @@ DEFAULT_TIMEOUT = 10.0
 # Nombre de la variable de entorno con la URL del endpoint POST.
 BACKEND_URL_ENV = "BACKEND_URL"
 
-# Asigna aqui la URL si prefieres no usar solo entorno, ej. desde otro script:
-#   import backend_client
-#   backend_client.BACKEND_URL = "https://servidor.com/api/plates"
-BACKEND_URL: Optional[str] = None
+# Endpoint (JSON POST con {"plate": "..."}).
+BACKEND_URL: Optional[str] = (
+    "https://backreconocimientoplacas-production.up.railway.app"
+    "/api/v1/entry-registrations/by-plate"
+)
+
+# Mismo token que usas en Postman (pestaña Authorization o header Bearer). 401 = falta o invalido.
+BACKEND_TOKEN: Optional[str] = None
 
 
 def _resolved_backend_url() -> str:
@@ -47,6 +41,13 @@ def _resolved_backend_url() -> str:
     if BACKEND_URL and str(BACKEND_URL).strip():
         return str(BACKEND_URL).strip()
     return (os.environ.get(BACKEND_URL_ENV) or "").strip()
+
+
+def _resolved_token() -> Optional[str]:
+    t = BACKEND_TOKEN
+    if t and str(t).strip():
+        return str(t).strip()
+    return (os.environ.get("BACKEND_TOKEN") or "").strip() or None
 
 
 @dataclass
@@ -61,7 +62,7 @@ def load_config() -> Optional[BackendConfig]:
     url = _resolved_backend_url()
     if not url:
         return None
-    token = (os.environ.get("BACKEND_TOKEN") or "").strip() or None
+    token = _resolved_token()
     try:
         timeout = float(os.environ.get("BACKEND_TIMEOUT", str(DEFAULT_TIMEOUT)))
     except ValueError:
@@ -69,19 +70,13 @@ def load_config() -> Optional[BackendConfig]:
     return BackendConfig(url=url, token=token, timeout=timeout)
 
 
-def _build_payload(
-    plate: str,
-    plate_type: Optional[str],
-    score: float,
-    stable: bool,
-) -> dict[str, Any]:
-    return {
-        "plate": plate,
-        "type": plate_type,
-        "score": float(score),
-        "stable": bool(stable),
-        "ts": datetime.now().isoformat(timespec="seconds"),
-    }
+def _plate_compact(plate: str) -> str:
+    """Misma placa sin espacios, como en el API (ej. BVX 67H -> BVX67H)."""
+    return re.sub(r"[^A-Za-z0-9]", "", plate or "").upper()
+
+
+def _build_payload(plate: str) -> dict[str, Any]:
+    return {"plate": _plate_compact(plate)}
 
 
 def send_plate_sync(
@@ -92,7 +87,7 @@ def send_plate_sync(
     config: BackendConfig,
 ) -> bool:
     """POST JSON al backend. Devuelve True si la respuesta HTTP es 2xx."""
-    payload = _build_payload(plate, plate_type, score, stable)
+    payload = _build_payload(plate)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     req = urllib.request.Request(
@@ -111,8 +106,13 @@ def send_plate_sync(
         with urllib.request.urlopen(req, timeout=config.timeout) as resp:
             return 200 <= resp.status < 300
     except urllib.error.HTTPError as e:
+        extra = ""
+        if e.code == 401 and not config.token:
+            extra = " (defina BACKEND_TOKEN o backend_client.BACKEND_TOKEN, igual que en Postman)"
+        elif e.code == 401:
+            extra = " (token invalido o expirado)"
         _log_backend_error(
-            f"HTTP {e.code} al enviar placa: {e.reason}",
+            f"HTTP {e.code} al enviar placa: {e.reason}{extra}",
             payload,
         )
         return False
@@ -138,10 +138,18 @@ def send_plate_async(
     score: float,
     stable: bool,
     config: BackendConfig,
+    on_done: Optional[Callable[[bool], None]] = None,
 ) -> None:
-    """Encola el POST en un hilo daemon (no bloquea video ni OCR)."""
+    """Encola el POST en un hilo daemon (no bloquea video ni OCR).
+    on_done(True) se llama si el servidor respondio 2xx; False si error de red/HTTP.
+    """
 
     def _run() -> None:
-        send_plate_sync(plate, plate_type, score, stable, config)
+        ok = send_plate_sync(plate, plate_type, score, stable, config)
+        if on_done is not None:
+            try:
+                on_done(bool(ok))
+            except Exception:
+                pass
 
     threading.Thread(target=_run, name="backend-post", daemon=True).start()
